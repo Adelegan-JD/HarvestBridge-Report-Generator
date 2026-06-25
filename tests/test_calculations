@@ -1,0 +1,146 @@
+"""
+tests/test_calculations.py — Tests for the calculation engine.
+"""
+
+import pytest
+from src.calculator import MetricCalculator, ReportData
+from src.utils import pct_change, safe_divide, bps_change
+import config
+
+
+class TestSafeArithmetic:
+    def test_pct_change_positive(self):
+        assert abs(pct_change(1100, 1000) - 0.10) < 1e-9
+
+    def test_pct_change_negative(self):
+        assert abs(pct_change(900, 1000) - (-0.10)) < 1e-9
+
+    def test_pct_change_zero_denominator(self):
+        assert pct_change(100, 0) is None
+
+    def test_pct_change_none_denominator(self):
+        assert pct_change(100, None) is None
+
+    def test_safe_divide_normal(self):
+        assert abs(safe_divide(1, 4) - 0.25) < 1e-9
+
+    def test_safe_divide_zero(self):
+        assert safe_divide(1, 0) == 0.0
+
+    def test_bps_change(self):
+        # 57.3% - 50.9% = 6.4ppt = 640 bps
+        result = bps_change(0.573, 0.509)
+        assert abs(result - 640) < 1.0
+
+
+class TestFinancialMetricExtraction:
+    def test_revenue_extracted_correctly(
+        self, sample_df_financial, sample_quarter_cols
+    ):
+        from src.data_loader import get_fin_value
+        val = get_fin_value(sample_df_financial, "Total revenue", "Q1 2026")
+        assert val == 3820.0
+
+    def test_gross_margin_extracted_correctly(
+        self, sample_df_financial
+    ):
+        from src.data_loader import get_fin_value
+        val = get_fin_value(sample_df_financial, "Gross margin (%)", "Q1 2026")
+        assert abs(val - 0.573) < 0.001
+
+    def test_net_income_positive(self, sample_df_financial):
+        from src.data_loader import get_fin_value
+        val = get_fin_value(sample_df_financial, "Net income / (loss)", "Q1 2026")
+        assert val > 0
+
+    def test_net_income_was_negative_q1_2025(self, sample_df_financial):
+        from src.data_loader import get_fin_value
+        val = get_fin_value(sample_df_financial, "Net income / (loss)", "Q1 2025")
+        assert val < 0
+
+
+class TestGrowthRateComputation:
+    def test_revenue_yoy_growth(self, sample_financial_metrics):
+        # Q1 2026 = 3820 vs Q1 2025 = 2800 → 36.4%
+        assert sample_financial_metrics.revenue_yoy is not None
+        assert abs(sample_financial_metrics.revenue_yoy * 100 - 36.4) < 0.5
+
+    def test_revenue_qoq_growth(self, sample_financial_metrics):
+        # Q1 2026 = 3820 vs Q4 2025 = 3675 → ~3.9%
+        assert sample_financial_metrics.revenue_qoq is not None
+        assert abs(sample_financial_metrics.revenue_qoq * 100 - 3.9) < 0.5
+
+    def test_gross_margin_bps_improvement(self, sample_financial_metrics):
+        # 57.3% vs 50.9% = 640 bps
+        assert sample_financial_metrics.gross_margin_delta_bps_yoy is not None
+        assert abs(sample_financial_metrics.gross_margin_delta_bps_yoy - 640) < 10
+
+
+class TestKPIGrowthRates:
+    def test_loans_qoq_correct(self, sample_kpi_metrics):
+        # 44200 vs 38400 = 15.1%
+        assert sample_kpi_metrics.loans_qoq is not None
+        assert abs(sample_kpi_metrics.loans_qoq * 100 - 15.1) < 0.5
+
+    def test_saas_qoq_correct(self, sample_kpi_metrics):
+        # 68400 vs 61500 = 11.2%
+        assert sample_kpi_metrics.saas_qoq is not None
+        assert abs(sample_kpi_metrics.saas_qoq * 100 - 11.2) < 0.5
+
+    def test_distributor_new_partners(self, sample_kpi_metrics):
+        # 54 - 47 = 7 new partners
+        assert sample_kpi_metrics.distributor_new == 7
+
+    def test_female_pct_computed(self, sample_kpi_metrics):
+        # 103 / 201 = 51.2%
+        assert sample_kpi_metrics.female_pct is not None
+        assert abs(sample_kpi_metrics.female_pct * 100 - 51.2) < 0.5
+
+
+class TestFullCalculationPipeline:
+    def test_compute_returns_report_data(
+        self, sample_df_financial, sample_df_kpi, sample_quarter_cols
+    ):
+        from src.data_loader import RawData
+        raw = RawData(
+            df_financial=sample_df_financial,
+            df_kpi=sample_df_kpi,
+            quarter_cols=sample_quarter_cols,
+            kpi_quarters=["Q4 2025", "Q1 2026"],
+        )
+        calc = MetricCalculator(config.KPI_DISPLAY_CONFIG, "Q2 2025")
+        rd   = calc.compute(raw)
+        assert rd.report_quarter == "Q1 2026"
+        assert rd.current.total_revenue == 3820.0
+        assert rd.current.net_income > 0
+
+    def test_new_quarter_no_code_change_required(
+        self, sample_df_financial, sample_df_kpi, sample_quarter_cols
+    ):
+        """Adding Q2 2026 as a new quarter should work without code changes."""
+        # Add Q2 2026 column to the financial DataFrame
+        import pandas as pd
+        df = sample_df_financial.copy()
+        df["Q2 2026"] = df["Q1 2026"] * 1.05  # Hypothetical 5% growth
+
+        # Update quarter_cols to include Q2 2026
+        qc = sample_quarter_cols
+        from src.data_loader import QuarterColumns
+        new_qc = QuarterColumns(
+            all_quarters=qc.actual_quarters + ["Q2 2026"],
+            actual_quarters=qc.actual_quarters + ["Q2 2026"],
+            projected_quarters=[],
+            latest_actual="Q2 2026",
+            prior_quarter="Q1 2026",
+            yoy_quarter="Q2 2025",
+            col_map={**qc.col_map, "Q2 2026": "Q2 2026"},
+            is_projected={**qc.is_projected, "Q2 2026": False},
+        )
+
+        from src.data_loader import RawData
+        raw = RawData(df, sample_df_kpi, new_qc, ["Q4 2025", "Q1 2026"])
+        calc = MetricCalculator(config.KPI_DISPLAY_CONFIG, "Q2 2025")
+        rd   = calc.compute(raw)
+
+        assert rd.report_quarter == "Q2 2026"
+        assert rd.current.total_revenue > 3820   # Should be ~4011
